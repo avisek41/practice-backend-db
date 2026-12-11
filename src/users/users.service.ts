@@ -2,13 +2,13 @@ import { Injectable, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { CreateUserDto } from './dto/create-user.dto.js';
 import * as bcrypt from 'bcrypt';
-import { JwtService } from '@nestjs/jwt';
+import { AuthService } from '../auth/auth.service.js';
 
 @Injectable()
 export class UsersService {
   constructor(
     private readonly prisma: PrismaService,
-    private readonly jwtService: JwtService, // 👈 2. Inject it here!
+    private readonly authService: AuthService,
   ) {}
 
   async create(data: CreateUserDto) {
@@ -19,7 +19,6 @@ export class UsersService {
     const saltRounds = 10;
     const hashedPassword = await bcrypt.hash(data.password, saltRounds);
 
-    // 3. Save the user
     const user = await this.prisma.user.create({
       data: {
         email: data.email,
@@ -27,25 +26,12 @@ export class UsersService {
       },
     });
 
-    // 👇 4. Generate the payload (What goes inside the token)
-    const payload = { sub: user.id, email: user.email };
+    const tokens = await this.authService.issueTokenPair(user);
 
-    // 👇 5. Generate both tokens!
-    const accessToken = await this.jwtService.signAsync(payload, {
-      secret: process.env.JWT_ACCESS_SECRET,
-      expiresIn: '15m',
-    });
-
-    const refreshToken = await this.jwtService.signAsync(payload, {
-      secret: process.env.JWT_REFRESH_SECRET,
-      expiresIn: '7d',
-    });
-
-    // 👇 6. Return the tokens!
     return {
       message: 'User successfully created!',
-      accessToken: accessToken,
-      refreshToken: refreshToken,
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
     };
   }
 

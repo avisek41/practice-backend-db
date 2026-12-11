@@ -14,8 +14,25 @@ model User {
   email    String @unique
   password String
 
-  posts     Post[]
-  createdAt DateTime @default(now())
+  posts         Post[]
+  refreshTokens RefreshToken[]
+  createdAt     DateTime       @default(now())
+}
+
+// Hashed refresh sessions. The raw token is never stored.
+model RefreshToken {
+  id                String    @id
+  userId            Int
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash         String    @unique
+  expiresAt         DateTime
+  revokedAt         DateTime?
+  replacedByTokenId String?
+  familyId          String
+  createdAt         DateTime  @default(now())
+
+  @@index([userId])
+  @@index([familyId])
 }
 
 model Post {

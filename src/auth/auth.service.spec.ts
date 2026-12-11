@@ -1,0 +1,518 @@
+import { INestApplication, ValidationPipe } from '@nestjs/common';
+import { JwtModule, JwtService } from '@nestjs/jwt';
+import { Test } from '@nestjs/testing';
+import * as bcrypt from 'bcrypt';
+import { createHash } from 'crypto';
+import request from 'supertest';
+import { AppModule } from '../app.module.js';
+import { PostsService } from '../posts/posts.service.js';
+import { PrismaService } from '../prisma/prisma.service.js';
+import { UsersController } from '../users/users.controller.js';
+import { UsersService } from '../users/users.service.js';
+import { AuthController } from './auth.controller.js';
+import { AuthGuard } from './auth.guard.js';
+import { AuthService } from './auth.service.js';
+
+const PASSWORD = 'password123';
+
+type StoredUser = {
+  id: number;
+  email: string;
+  password: string;
+};
+
+type StoredRefreshToken = {
+  id: string;
+  userId: number;
+  tokenHash: string;
+  expiresAt: Date;
+  revokedAt: Date | null;
+  replacedByTokenId: string | null;
+  familyId: string;
+  createdAt: Date;
+};
+
+type RefreshClaims = {
+  jti: string;
+  familyId: string;
+  type: string;
+  sub: number;
+};
+
+type AccessClaims = {
+  sid: string;
+  type: string;
+  sub: number;
+};
+
+function sha256(value: string) {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+type FakePrisma = {
+  user: {
+    findUnique: (args: {
+      where: { email?: string; id?: number };
+    }) => Promise<StoredUser | null>;
+    create: (args: {
+      data: { email: string; password: string };
+    }) => Promise<StoredUser>;
+    findMany: () => Promise<StoredUser[]>;
+  };
+  refreshToken: {
+    create: (args: {
+      data: Omit<
+        StoredRefreshToken,
+        'revokedAt' | 'replacedByTokenId' | 'createdAt'
+      > &
+        Partial<StoredRefreshToken>;
+    }) => Promise<StoredRefreshToken>;
+    findUnique: (args: {
+      where: { id: string };
+    }) => Promise<StoredRefreshToken | null>;
+    updateMany: (args: {
+      where: Record<string, unknown>;
+      data: Partial<StoredRefreshToken>;
+    }) => Promise<{ count: number }>;
+  };
+  $transaction: <T>(callback: (tx: FakePrisma) => Promise<T>) => Promise<T>;
+};
+
+function createFakePrisma() {
+  const users: StoredUser[] = [];
+  const refreshTokens: StoredRefreshToken[] = [];
+
+  const matches = (row: StoredRefreshToken, where: Record<string, unknown>) =>
+    Object.entries(where).every(
+      ([key, value]) => row[key as keyof StoredRefreshToken] === value,
+    );
+
+  const prisma: FakePrisma = {
+    user: {
+      findUnique: async ({
+        where,
+      }: {
+        where: { email?: string; id?: number };
+      }) =>
+        users.find((user) => {
+          if (where.email !== undefined) return user.email === where.email;
+          if (where.id !== undefined) return user.id === where.id;
+          return false;
+        }) ?? null,
+      create: async ({
+        data,
+      }: {
+        data: { email: string; password: string };
+      }) => {
+        const user = {
+          id: users.length + 1,
+          email: data.email,
+          password: data.password,
+        };
+        users.push(user);
+        return user;
+      },
+      findMany: async () => users,
+    },
+    refreshToken: {
+      create: async ({
+        data,
+      }: {
+        data: Omit<
+          StoredRefreshToken,
+          'revokedAt' | 'replacedByTokenId' | 'createdAt'
+        > &
+          Partial<StoredRefreshToken>;
+      }) => {
+        const row: StoredRefreshToken = {
+          revokedAt: null,
+          replacedByTokenId: null,
+          createdAt: new Date(),
+          ...data,
+        };
+        refreshTokens.push(row);
+        return row;
+      },
+      findUnique: async ({ where }: { where: { id: string } }) =>
+        refreshTokens.find((token) => token.id === where.id) ?? null,
+      updateMany: async ({
+        where,
+        data,
+      }: {
+        where: Record<string, unknown>;
+        data: Partial<StoredRefreshToken>;
+      }) => {
+        let count = 0;
+        for (const token of refreshTokens) {
+          if (matches(token, where)) {
+            Object.assign(token, data);
+            count += 1;
+          }
+        }
+        return { count };
+      },
+    },
+    $transaction: (callback) => callback(prisma),
+  };
+
+  return { prisma, users, refreshTokens };
+}
+
+function decode<T>(jwt: JwtService, token: string): T {
+  const decoded = jwt.decode(token);
+  if (!decoded || typeof decoded === 'string') {
+    throw new Error('expected a JWT payload');
+  }
+  return decoded as T;
+}
+
+async function createHarness(emails: string[]) {
+  const fake = createFakePrisma();
+  for (const email of emails) {
+    fake.users.push({
+      id: fake.users.length + 1,
+      email,
+      password: await bcrypt.hash(PASSWORD, 4),
+    });
+  }
+
+  const moduleRef = await Test.createTestingModule({
+    imports: [JwtModule.register({ global: true })],
+    controllers: [AuthController, UsersController],
+    providers: [
+      AuthService,
+      AuthGuard,
+      UsersService,
+      { provide: PrismaService, useValue: fake.prisma },
+    ],
+  }).compile();
+
+  const app = moduleRef.createNestApplication();
+  app.useGlobalPipes(
+    new ValidationPipe({
+      whitelist: true,
+      forbidNonWhitelisted: true,
+    }),
+  );
+  await app.init();
+
+  return {
+    app,
+    jwt: moduleRef.get(JwtService),
+    refreshTokens: fake.refreshTokens,
+  };
+}
+
+async function withApp(
+  emails: string[],
+  run: (harness: Awaited<ReturnType<typeof createHarness>>) => Promise<void>,
+) {
+  const harness = await createHarness(emails);
+  try {
+    await run(harness);
+  } finally {
+    await harness.app.close();
+  }
+}
+
+function login(app: INestApplication, email: string) {
+  return request(app.getHttpServer())
+    .post('/auth/login')
+    .send({ email, password: PASSWORD });
+}
+
+describe('refresh token lifecycle', () => {
+  const previousAccessSecret = process.env.JWT_ACCESS_SECRET;
+  const previousRefreshSecret = process.env.JWT_REFRESH_SECRET;
+
+  beforeAll(() => {
+    process.env.JWT_ACCESS_SECRET = 'test-access-secret';
+    process.env.JWT_REFRESH_SECRET = 'test-refresh-secret';
+  });
+
+  afterAll(() => {
+    process.env.JWT_ACCESS_SECRET = previousAccessSecret;
+    process.env.JWT_REFRESH_SECRET = previousRefreshSecret;
+  });
+
+  it('stores a hash of the refresh token on login, not the plaintext', async () => {
+    await withApp(['ada@example.com'], async ({ app, jwt, refreshTokens }) => {
+      const response = await login(app, 'ada@example.com').expect(200);
+      const refreshToken = response.body.refreshToken as string;
+      const access = decode<AccessClaims>(jwt, response.body.accessToken);
+      const refresh = decode<RefreshClaims>(jwt, refreshToken);
+
+      expect(refreshTokens).toHaveLength(1);
+      expect(refreshTokens[0]).toMatchObject({
+        id: refresh.jti,
+        userId: refresh.sub,
+        familyId: refresh.familyId,
+        tokenHash: sha256(refreshToken),
+        revokedAt: null,
+        replacedByTokenId: null,
+      });
+      expect(refreshTokens[0].tokenHash).not.toBe(refreshToken);
+      expect(JSON.stringify(refreshTokens[0])).not.toContain(refreshToken);
+      expect(access.sid).toBe(refresh.familyId);
+      expect(access.type).toBe('access');
+      expect(refresh.type).toBe('refresh');
+    });
+  });
+
+  it('stores a hash when signup issues tokens', async () => {
+    await withApp([], async ({ app, refreshTokens }) => {
+      const response = await request(app.getHttpServer())
+        .post('/users')
+        .send({
+          email: 'new@example.com',
+          password: PASSWORD,
+          confirmPassword: PASSWORD,
+        })
+        .expect(201);
+
+      expect(refreshTokens).toHaveLength(1);
+      expect(refreshTokens[0].tokenHash).toBe(
+        sha256(response.body.refreshToken),
+      );
+      expect(refreshTokens[0].tokenHash).not.toBe(response.body.refreshToken);
+    });
+  });
+
+  it('rotates a valid refresh token from the body or bearer header', async () => {
+    await withApp(['ada@example.com'], async ({ app, jwt, refreshTokens }) => {
+      const first = await login(app, 'ada@example.com').expect(200);
+      const original = decode<RefreshClaims>(jwt, first.body.refreshToken);
+
+      const rotated = await request(app.getHttpServer())
+        .post('/auth/refresh')
+        .send({ refreshToken: first.body.refreshToken })
+        .expect(200);
+
+      expect(rotated.body.accessToken).not.toBe(first.body.accessToken);
+      expect(rotated.body.refreshToken).not.toBe(first.body.refreshToken);
+
+      const next = decode<RefreshClaims>(jwt, rotated.body.refreshToken);
+      const previous = refreshTokens.find((token) => token.id === original.jti);
+      const current = refreshTokens.find((token) => token.id === next.jti);
+
+      expect(previous?.revokedAt).toBeInstanceOf(Date);
+      expect(previous?.replacedByTokenId).toBe(next.jti);
+      expect(current).toMatchObject({
+        familyId: original.familyId,
+        tokenHash: sha256(rotated.body.refreshToken),
+        revokedAt: null,
+        replacedByTokenId: null,
+      });
+      expect(decode<AccessClaims>(jwt, rotated.body.accessToken).sid).toBe(
+        original.familyId,
+      );
+
+      await request(app.getHttpServer())
+        .post('/auth/refresh')
+        .send({ refreshToken: rotated.body.refreshToken, extra: true })
+        .expect(400);
+
+      const fromHeader = await request(app.getHttpServer())
+        .post('/auth/refresh')
+        .set('Authorization', `Bearer ${rotated.body.refreshToken}`)
+        .expect(200);
+
+      expect(fromHeader.body.refreshToken).not.toBe(rotated.body.refreshToken);
+      expect(
+        decode<RefreshClaims>(jwt, fromHeader.body.refreshToken).familyId,
+      ).toBe(original.familyId);
+    });
+  });
+
+  it('rejects reuse of a rotated refresh token and revokes the family', async () => {
+    await withApp(['ada@example.com', 'grace@example.com'], async ({ app }) => {
+      const ada = await login(app, 'ada@example.com').expect(200);
+      const grace = await login(app, 'grace@example.com').expect(200);
+      const rotated = await request(app.getHttpServer())
+        .post('/auth/refresh')
+        .send({ refreshToken: ada.body.refreshToken })
+        .expect(200);
+
+      await request(app.getHttpServer())
+        .post('/auth/refresh')
+        .send({ refreshToken: ada.body.refreshToken })
+        .expect(401);
+
+      await request(app.getHttpServer())
+        .post('/auth/refresh')
+        .send({ refreshToken: rotated.body.refreshToken })
+        .expect(401);
+
+      await request(app.getHttpServer())
+        .post('/auth/refresh')
+        .set('Authorization', `Bearer ${grace.body.refreshToken}`)
+        .expect(200);
+    });
+  });
+
+  it('revokes the session on logout so a later refresh fails', async () => {
+    await withApp(['ada@example.com'], async ({ app, refreshTokens }) => {
+      const first = await login(app, 'ada@example.com').expect(200);
+
+      await request(app.getHttpServer())
+        .post('/auth/logout')
+        .set('Authorization', `Bearer ${first.body.accessToken}`)
+        .expect(200);
+
+      await request(app.getHttpServer())
+        .post('/auth/logout')
+        .set('Authorization', `Bearer ${first.body.accessToken}`)
+        .expect(200);
+
+      await request(app.getHttpServer())
+        .post('/auth/refresh')
+        .send({ refreshToken: first.body.refreshToken })
+        .expect(401);
+
+      expect(refreshTokens[0].revokedAt).toBeInstanceOf(Date);
+    });
+  });
+
+  it('revokes the presented refresh token family on logout', async () => {
+    await withApp(['ada@example.com', 'grace@example.com'], async ({ app }) => {
+      const ada = await login(app, 'ada@example.com').expect(200);
+      const grace = await login(app, 'grace@example.com').expect(200);
+
+      await request(app.getHttpServer())
+        .post('/auth/logout')
+        .set('Authorization', `Bearer ${ada.body.accessToken}`)
+        .send({ refreshToken: grace.body.refreshToken })
+        .expect(401);
+
+      await request(app.getHttpServer())
+        .post('/auth/refresh')
+        .send({ refreshToken: grace.body.refreshToken })
+        .expect(200);
+
+      const again = await login(app, 'ada@example.com').expect(200);
+      await request(app.getHttpServer())
+        .post('/auth/logout')
+        .set('Authorization', `Bearer ${again.body.accessToken}`)
+        .send({ refreshToken: again.body.refreshToken })
+        .expect(200);
+
+      await request(app.getHttpServer())
+        .post('/auth/refresh')
+        .send({ refreshToken: again.body.refreshToken })
+        .expect(401);
+    });
+  });
+
+  it('rejects an expired refresh token without revoking other sessions', async () => {
+    await withApp(['ada@example.com'], async ({ app, jwt, refreshTokens }) => {
+      const ada = await login(app, 'ada@example.com').expect(200);
+      const expired = await jwt.signAsync(
+        {
+          sub: 1,
+          email: 'ada@example.com',
+          jti: '00000000-0000-4000-8000-000000000002',
+          familyId: '00000000-0000-4000-8000-000000000003',
+          type: 'refresh',
+        },
+        {
+          secret: process.env.JWT_REFRESH_SECRET,
+          expiresIn: '-10s',
+        },
+      );
+      refreshTokens.push({
+        id: '00000000-0000-4000-8000-000000000002',
+        userId: 1,
+        tokenHash: sha256(expired),
+        expiresAt: new Date(Date.now() + 60_000),
+        revokedAt: null,
+        replacedByTokenId: null,
+        familyId: '00000000-0000-4000-8000-000000000003',
+        createdAt: new Date(),
+      });
+
+      await request(app.getHttpServer())
+        .post('/auth/refresh')
+        .send({ refreshToken: expired })
+        .expect(401);
+
+      const planted = refreshTokens.find(
+        (token) => token.id === '00000000-0000-4000-8000-000000000002',
+      );
+      expect(planted?.revokedAt).toBeNull();
+      expect(planted?.replacedByTokenId).toBeNull();
+
+      await request(app.getHttpServer())
+        .post('/auth/refresh')
+        .send({ refreshToken: ada.body.refreshToken })
+        .expect(200);
+    });
+  });
+
+  it('rejects an unknown refresh token', async () => {
+    await withApp(['ada@example.com'], async ({ app, jwt, refreshTokens }) => {
+      const ada = await login(app, 'ada@example.com').expect(200);
+      const unknown = await jwt.signAsync(
+        {
+          sub: 1,
+          email: 'ada@example.com',
+          jti: '00000000-0000-4000-8000-000000000010',
+          familyId: '00000000-0000-4000-8000-000000000011',
+          type: 'refresh',
+        },
+        { secret: process.env.JWT_REFRESH_SECRET, expiresIn: '7d' },
+      );
+
+      await request(app.getHttpServer())
+        .post('/auth/refresh')
+        .send({ refreshToken: unknown })
+        .expect(401);
+
+      expect(
+        refreshTokens.some(
+          (token) => token.id === '00000000-0000-4000-8000-000000000010',
+        ),
+      ).toBe(false);
+
+      await request(app.getHttpServer())
+        .post('/auth/refresh')
+        .send({ refreshToken: ada.body.refreshToken })
+        .expect(200);
+    });
+  });
+
+  it('rejects a refresh token whose stored hash does not match', async () => {
+    await withApp(['ada@example.com'], async ({ app, refreshTokens }) => {
+      const ada = await login(app, 'ada@example.com').expect(200);
+      refreshTokens[0].tokenHash = 'ab'.repeat(32);
+
+      await request(app.getHttpServer())
+        .post('/auth/refresh')
+        .send({ refreshToken: ada.body.refreshToken })
+        .expect(401);
+
+      expect(refreshTokens[0].revokedAt).toBeNull();
+    });
+  });
+
+  it('rejects logout without an access token', async () => {
+    await withApp(['ada@example.com'], async ({ app }) => {
+      await request(app.getHttpServer()).post('/auth/logout').expect(401);
+    });
+  });
+
+  it('compiles the app with auth wired to the shared prisma provider', async () => {
+    const fake = createFakePrisma();
+    const moduleRef = await Test.createTestingModule({
+      imports: [AppModule],
+    })
+      .overrideProvider(PrismaService)
+      .useValue(fake.prisma)
+      .compile();
+
+    expect(moduleRef.get(AuthService)).toBeInstanceOf(AuthService);
+    expect(moduleRef.get(UsersService)).toBeInstanceOf(UsersService);
+    expect(moduleRef.get(PostsService)).toBeInstanceOf(PostsService);
+    expect(moduleRef.get(PrismaService)).toBe(fake.prisma);
+    await moduleRef.close();
+  });
+});

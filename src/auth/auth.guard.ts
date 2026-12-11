@@ -6,36 +6,38 @@ import {
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 
+export function extractBearerToken(authorization?: string): string | undefined {
+  const [type, token] = authorization?.split(' ') ?? [];
+  return type === 'Bearer' ? token : undefined;
+}
+
 @Injectable()
 export class AuthGuard implements CanActivate {
   constructor(private jwtService: JwtService) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
-    // 1. Grab the request ticket
     const request = context.switchToHttp().getRequest();
-
-    // 2. Look for the token in the Headers
-    const token = this.extractTokenFromHeader(request);
+    const token = extractBearerToken(request.headers?.authorization);
     if (!token) {
       throw new UnauthorizedException('You must be logged in to do this!');
     }
 
     try {
-      // 3. The Bouncer cryptographically verifies the token is real!
-      const payload = await this.jwtService.verifyAsync(token, {
-        secret: process.env.JWT_ACCESS_SECRET,
-      });
-      // 4. Attach their ID to the request so the Chef knows who they are!
+      const payload = await this.jwtService.verifyAsync<{ type?: string }>(
+        token,
+        { secret: process.env.JWT_ACCESS_SECRET },
+      );
+      if (payload.type === 'refresh') {
+        throw new UnauthorizedException('Invalid or expired token!');
+      }
       request['user'] = payload;
-    } catch {
+    } catch (error) {
+      if (error instanceof UnauthorizedException) {
+        throw error;
+      }
       throw new UnauthorizedException('Invalid or expired token!');
     }
 
-    return true; // Let them in!
-  }
-
-  private extractTokenFromHeader(request: any): string | undefined {
-    const [type, token] = request.headers.authorization?.split(' ') ?? [];
-    return type === 'Bearer' ? token : undefined;
+    return true;
   }
 }

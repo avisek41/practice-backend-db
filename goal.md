@@ -1,6 +1,6 @@
 # Blog API Project Goals
 
-Here is the grand vision of exactly what we are building for this Blog API, from Phase 0 all the way to Phase 6!
+Here is the grand vision of exactly what we are building for this Blog API, from Phase 0 all the way to Phase 7!
 
 ### ✅ Phase 0: The Basics (COMPLETED!)
 
@@ -36,3 +36,16 @@ Here is the grand vision of exactly what we are building for this Blog API, from
 
 - **The Problem:** Manually testing every single route in Swagger every time you change a line of code is exhausting.
 - **What we built:** Automated test suite with Vitest verifying controllers and services run cleanly and reliably.
+
+---
+
+### 🟡 Phase 7: Image Upload (Post Cover Images) (UP NEXT!)
+
+- **The Problem:** Real blogs have cover images, but so far our API only accepts text JSON (`application/json`). Databases should not store heavy image files directly (it degrades database performance), and we must prevent users from uploading oversized or malicious files (like `.exe` or `.sh`).
+- **What we will build:**
+  1. Add a `coverImage` string column to our `Post` model in Prisma.
+  2. Handle binary `multipart/form-data` uploads in NestJS using Multer and `FileInterceptor`.
+  3. Validate uploaded files with `ParseFilePipe` (enforce max size e.g. 3MB, and allow only image types: JPG, PNG, WEBP).
+  4. Save files with collision-proof unique filenames and serve them as public static assets.
+  5. Connect uploads to Swagger UI so you can test uploading directly with a file picker button!
+

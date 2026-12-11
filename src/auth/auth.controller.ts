@@ -1,0 +1,58 @@
+import {
+  Body,
+  Controller,
+  Headers,
+  HttpCode,
+  HttpStatus,
+  Post,
+  Request,
+  UseGuards,
+} from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { AuthGuard, extractBearerToken } from './auth.guard.js';
+import { AuthService } from './auth.service.js';
+import { AccessTokenPayload } from './auth.types.js';
+import { LoginDto } from './dto/login.dto.js';
+import { LogoutDto } from './dto/logout.dto.js';
+import { RefreshTokenDto } from './dto/refresh-token.dto.js';
+
+@ApiTags('auth')
+@Controller('auth')
+export class AuthController {
+  constructor(private readonly authService: AuthService) {}
+
+  @ApiOperation({ summary: 'Log in and start a refresh session' })
+  @HttpCode(HttpStatus.OK)
+  @Post('login')
+  login(@Body() body: LoginDto) {
+    return this.authService.login(body);
+  }
+
+  @ApiOperation({
+    summary: 'Rotate a refresh token and issue a new access token',
+  })
+  @HttpCode(HttpStatus.OK)
+  @Post('refresh')
+  refresh(
+    @Body() body: RefreshTokenDto,
+    @Headers('authorization') authorization?: string | string[],
+  ) {
+    const headerValue = Array.isArray(authorization)
+      ? authorization[0]
+      : authorization;
+    const refreshToken = body?.refreshToken ?? extractBearerToken(headerValue);
+    return this.authService.refresh(refreshToken);
+  }
+
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Revoke the current refresh session' })
+  @UseGuards(AuthGuard)
+  @HttpCode(HttpStatus.OK)
+  @Post('logout')
+  logout(
+    @Request() req: { user: AccessTokenPayload },
+    @Body() body?: LogoutDto,
+  ) {
+    return this.authService.logout(req.user, body?.refreshToken);
+  }
+}
