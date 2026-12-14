@@ -1,10 +1,12 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { JwtModule, JwtService } from '@nestjs/jwt';
 import { Test } from '@nestjs/testing';
+import { Prisma } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import { createHash } from 'crypto';
 import request from 'supertest';
 import { AppModule } from '../app.module.js';
+import { PrismaExceptionFilter } from '../common/filters/prisma-exception.filter.js';
 import { PostsService } from '../posts/posts.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { UsersController } from '../users/users.controller.js';
@@ -15,11 +17,26 @@ import { AuthService } from './auth.service.js';
 
 const PASSWORD = 'password123';
 
+const SEEDED_AT = new Date('2024-01-02T00:00:00.000Z');
+
+type UserSelect = Partial<Record<keyof StoredUser, boolean>>;
+
 type StoredUser = {
   id: number;
   email: string;
   password: string;
+  createdAt: Date;
+  posts: unknown[];
 };
+
+function projectUser(user: StoredUser, select?: UserSelect) {
+  if (!select) return user;
+  const projected: Partial<StoredUser> = {};
+  for (const key of Object.keys(select) as (keyof StoredUser)[]) {
+    if (select[key]) projected[key] = user[key] as never;
+  }
+  return projected;
+}
 
 type StoredRefreshToken = {
   id: string;
@@ -53,11 +70,14 @@ type FakePrisma = {
   user: {
     findUnique: (args: {
       where: { email?: string; id?: number };
-    }) => Promise<StoredUser | null>;
+      select?: UserSelect;
+    }) => Promise<StoredUser | Partial<StoredUser> | null>;
     create: (args: {
       data: { email: string; password: string };
     }) => Promise<StoredUser>;
-    findMany: () => Promise<StoredUser[]>;
+    findMany: (args?: {
+      select?: UserSelect;
+    }) => Promise<Array<StoredUser | Partial<StoredUser>>>;
   };
   refreshToken: {
     create: (args: {
@@ -81,6 +101,7 @@ type FakePrisma = {
 function createFakePrisma() {
   const users: StoredUser[] = [];
   const refreshTokens: StoredRefreshToken[] = [];
+  const userQueries: unknown[] = [];
 
   const matches = (row: StoredRefreshToken, where: Record<string, unknown>) =>
     Object.entries(where).every(
@@ -89,30 +110,51 @@ function createFakePrisma() {
 
   const prisma: FakePrisma = {
     user: {
-      findUnique: async ({
-        where,
-      }: {
+      findUnique: async (args: {
         where: { email?: string; id?: number };
-      }) =>
-        users.find((user) => {
-          if (where.email !== undefined) return user.email === where.email;
-          if (where.id !== undefined) return user.id === where.id;
-          return false;
-        }) ?? null,
+        select?: UserSelect;
+      }) => {
+        userQueries.push(args);
+        const user =
+          users.find((row) => {
+            if (args.where.email !== undefined) {
+              return row.email === args.where.email;
+            }
+            if (args.where.id !== undefined) return row.id === args.where.id;
+            return false;
+          }) ?? null;
+        if (!user) return null;
+        return projectUser(user, args.select);
+      },
       create: async ({
         data,
       }: {
         data: { email: string; password: string };
       }) => {
-        const user = {
+        if (users.some((user) => user.email === data.email)) {
+          throw new Prisma.PrismaClientKnownRequestError(
+            'Unique constraint failed on the fields: (`email`)',
+            {
+              code: 'P2002',
+              clientVersion: '6.19.3',
+              meta: { target: ['email'] },
+            },
+          );
+        }
+        const user: StoredUser = {
           id: users.length + 1,
           email: data.email,
           password: data.password,
+          createdAt: new Date(),
+          posts: [],
         };
         users.push(user);
         return user;
       },
-      findMany: async () => users,
+      findMany: async (args?: { select?: UserSelect }) => {
+        userQueries.push(args ?? {});
+        return users.map((user) => projectUser(user, args?.select));
+      },
     },
     refreshToken: {
       create: async ({
@@ -155,7 +197,7 @@ function createFakePrisma() {
     $transaction: (callback) => callback(prisma),
   };
 
-  return { prisma, users, refreshTokens };
+  return { prisma, users, refreshTokens, userQueries };
 }
 
 function decode<T>(jwt: JwtService, token: string): T {
@@ -173,6 +215,8 @@ async function createHarness(emails: string[]) {
       id: fake.users.length + 1,
       email,
       password: await bcrypt.hash(PASSWORD, 4),
+      createdAt: SEEDED_AT,
+      posts: [],
     });
   }
 
@@ -194,12 +238,14 @@ async function createHarness(emails: string[]) {
       forbidNonWhitelisted: true,
     }),
   );
+  app.useGlobalFilters(new PrismaExceptionFilter());
   await app.init();
 
   return {
     app,
     jwt: moduleRef.get(JwtService),
     refreshTokens: fake.refreshTokens,
+    userQueries: fake.userQueries,
   };
 }
 
@@ -514,5 +560,89 @@ describe('refresh token lifecycle', () => {
     expect(moduleRef.get(PostsService)).toBeInstanceOf(PostsService);
     expect(moduleRef.get(PrismaService)).toBe(fake.prisma);
     await moduleRef.close();
+  });
+
+  it('omits password hashes when listing users', async () => {
+    await withApp(['ada@example.com'], async ({ app, userQueries }) => {
+      const response = await request(app.getHttpServer())
+        .get('/users')
+        .expect(200);
+
+      expect(response.body).toEqual([
+        {
+          id: 1,
+          email: 'ada@example.com',
+          createdAt: SEEDED_AT.toISOString(),
+          posts: [],
+        },
+      ]);
+      expect(JSON.stringify(response.body)).not.toContain('password');
+      expect(userQueries).toContainEqual({
+        select: {
+          id: true,
+          email: true,
+          createdAt: true,
+          posts: true,
+        },
+      });
+    });
+  });
+
+  it('returns the authenticated profile from GET /users/me', async () => {
+    await withApp(['ada@example.com'], async ({ app, userQueries }) => {
+      const loginResponse = await login(app, 'ada@example.com').expect(200);
+
+      const response = await request(app.getHttpServer())
+        .get('/users/me')
+        .set('Authorization', `Bearer ${loginResponse.body.accessToken}`)
+        .expect(200);
+
+      expect(response.body).toEqual({
+        id: 1,
+        email: 'ada@example.com',
+        createdAt: SEEDED_AT.toISOString(),
+      });
+      expect(response.body.password).toBeUndefined();
+      expect(userQueries).toContainEqual({
+        where: { id: 1 },
+        select: {
+          id: true,
+          email: true,
+          createdAt: true,
+        },
+      });
+    });
+  });
+
+  it('rejects GET /users/me without an access token', async () => {
+    await withApp(['ada@example.com'], async ({ app }) => {
+      await request(app.getHttpServer()).get('/users/me').expect(401);
+
+      const loginResponse = await login(app, 'ada@example.com').expect(200);
+      await request(app.getHttpServer())
+        .get('/users/me')
+        .set('Authorization', `Bearer ${loginResponse.body.refreshToken}`)
+        .expect(401);
+    });
+  });
+
+  it('maps a duplicate email (P2002) to 409', async () => {
+    await withApp(['ada@example.com'], async ({ app, refreshTokens }) => {
+      const response = await request(app.getHttpServer())
+        .post('/users')
+        .send({
+          email: 'ada@example.com',
+          password: PASSWORD,
+          confirmPassword: PASSWORD,
+        })
+        .expect(409);
+
+      expect(response.body).toEqual({
+        statusCode: 409,
+        message: 'Unique constraint failed',
+        error: 'Conflict',
+      });
+      expect(refreshTokens).toHaveLength(0);
+    });
   });
 });

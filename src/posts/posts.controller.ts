@@ -10,11 +10,17 @@ import {
   Request,
   Query,
 } from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
+import { AuthGuard, OptionalAuthGuard } from '../auth/auth.guard.js';
+import { AccessTokenPayload } from '../auth/auth.types.js';
 import { CreatePostDto } from './dto/create-post.dto.js';
+import { GetPostsQueryDto } from './dto/get-posts-query.dto.js';
 import { PostsService } from './posts.service.js';
 import { UpdatePostDto } from './dto/update-post.dto.js';
-import { AuthGuard } from '../auth/auth.guard.js';
-import { ApiBearerAuth } from '@nestjs/swagger';
+
+type RequestWithUser = {
+  user?: AccessTokenPayload;
+};
 
 @Controller('posts')
 export class PostsController {
@@ -24,31 +30,40 @@ export class PostsController {
   @ApiBearerAuth()
   @UseGuards(AuthGuard)
   @Post()
-  create(@Request() req: any, @Body() body: CreatePostDto) {
+  create(
+    @Request() req: { user: AccessTokenPayload },
+    @Body() body: CreatePostDto,
+  ) {
     const authorId = req.user.sub;
 
     return this.postsService.create(body, authorId);
   }
 
+  @ApiOperation({
+    summary:
+      'List posts. Anonymous callers see published posts. Authors can pass published=false to list their own drafts.',
+  })
+  @UseGuards(OptionalAuthGuard)
   @Get()
-  findAll(
-    @Query('page') page: string = '1',
-    @Query('limit') limit: string = '10',
-    @Query('published') published?: string,
-  ) {
-    return this.postsService.findAll(Number(page), Number(limit), published);
+  findAll(@Request() req: RequestWithUser, @Query() query: GetPostsQueryDto) {
+    return this.postsService.findAll(query, req.user?.sub);
   }
 
+  @ApiOperation({
+    summary:
+      'Get one post. Unpublished posts are visible only to their author.',
+  })
+  @UseGuards(OptionalAuthGuard)
   @Get(':id')
-  findOne(@Param('id') id: string) {
-    return this.postsService.findOne(Number(id));
+  findOne(@Request() req: RequestWithUser, @Param('id') id: string) {
+    return this.postsService.findOne(Number(id), req.user?.sub);
   }
 
   @ApiBearerAuth()
   @UseGuards(AuthGuard)
   @Patch(':id')
   update(
-    @Request() req: any,
+    @Request() req: { user: AccessTokenPayload },
     @Param('id') id: string,
     @Body() body: UpdatePostDto,
   ) {
@@ -59,7 +74,10 @@ export class PostsController {
   @ApiBearerAuth()
   @UseGuards(AuthGuard)
   @Delete(':id')
-  remove(@Request() req: any, @Param('id') id: string) {
+  remove(
+    @Request() req: { user: AccessTokenPayload },
+    @Param('id') id: string,
+  ) {
     const authorId = req.user.sub; // Grab their ID from the token
     return this.postsService.remove(Number(id), authorId);
   }
