@@ -3,9 +3,15 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { CreatePostDto } from './dto/create-post.dto.js';
+import { GetPostsQueryDto } from './dto/get-posts-query.dto.js';
 import { UpdatePostDto } from './dto/update-post.dto.js';
+
+const DEFAULT_PAGE = 1;
+const DEFAULT_LIMIT = 10;
+const MAX_LIMIT = 50;
 
 @Injectable()
 export class PostsService {
@@ -20,24 +26,46 @@ export class PostsService {
     });
   }
 
-  findAll(page: number, limit: number, published?: string) {
-    // 2. Math! If we are on Page 2, and the limit is 10, we want to SKIP the first 10 posts!
-    const skipAmount = (page - 1) * limit;
-    // 👇 2. Dynamically build our search filter!
-    const whereFilter: any = {};
-    if (published === 'true') whereFilter.published = true;
-    if (published === 'false') whereFilter.published = false;
+  async findAll(query: GetPostsQueryDto, viewerId?: number) {
+    const page = clampPage(query.page);
+    const limit = clampLimit(query.limit);
+    const where = visiblePostsWhere(
+      query.published,
+      normalizeViewerId(viewerId),
+    );
 
-    return this.prisma.post.findMany({
-      where: whereFilter, // 👈 3. Hand the filter to Prisma!
-      skip: skipAmount, // 👈 Skip the old posts
-      take: limit, // 👈 Take only the requested amount
-      orderBy: { createdAt: 'desc' }, // 👈 Sort by newest first!
-    });
+    const [data, total] = await this.prisma.$transaction([
+      this.prisma.post.findMany({
+        where,
+        skip: (page - 1) * limit,
+        take: limit,
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.post.count({ where }),
+    ]);
+
+    return {
+      data,
+      meta: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+      },
+    };
   }
 
-  findOne(id: number) {
-    return this.prisma.post.findUnique({ where: { id } });
+  async findOne(id: number, viewerId?: number) {
+    if (!Number.isInteger(id)) {
+      throw new NotFoundException('Post not found');
+    }
+
+    const post = await this.prisma.post.findUnique({ where: { id } });
+    const authorId = normalizeViewerId(viewerId);
+    if (!post || (post.published === false && post.authorId !== authorId)) {
+      throw new NotFoundException('Post not found');
+    }
+    return post;
   }
 
   // 👇 1. Tell the Chef to expect the authorId as the 3rd argument
@@ -73,4 +101,32 @@ export class PostsService {
     // 3. If they passed the check, delete it!
     return this.prisma.post.delete({ where: { id } });
   }
+}
+
+function clampPage(page?: number): number {
+  if (page === undefined || !Number.isFinite(page)) return DEFAULT_PAGE;
+  return Math.max(DEFAULT_PAGE, Math.trunc(page));
+}
+
+function clampLimit(limit?: number): number {
+  if (limit === undefined || !Number.isFinite(limit)) return DEFAULT_LIMIT;
+  return Math.min(MAX_LIMIT, Math.max(1, Math.trunc(limit)));
+}
+
+function normalizeViewerId(viewerId?: number): number | undefined {
+  if (viewerId === undefined) return undefined;
+  const id = Number(viewerId);
+  return Number.isInteger(id) ? id : undefined;
+}
+
+// Drafts belong to their author. Everyone else, including anonymous callers
+// who pass published=false, receives published posts only.
+function visiblePostsWhere(
+  published: boolean | undefined,
+  viewerId?: number,
+): Prisma.PostWhereInput {
+  if (published === false && viewerId !== undefined) {
+    return { published: false, authorId: viewerId };
+  }
+  return { published: true };
 }
