@@ -261,6 +261,11 @@ async function withApp(
   }
 }
 
+function restoreEnv(name: string, value: string | undefined) {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+}
+
 function login(app: INestApplication, email: string) {
   return request(app.getHttpServer())
     .post('/auth/login')
@@ -547,19 +552,32 @@ describe('refresh token lifecycle', () => {
   });
 
   it('compiles the app with auth wired to the shared prisma provider', async () => {
-    const fake = createFakePrisma();
-    const moduleRef = await Test.createTestingModule({
-      imports: [AppModule],
-    })
-      .overrideProvider(PrismaService)
-      .useValue(fake.prisma)
-      .compile();
+    const previousUrl = process.env.SUPABASE_URL;
+    const previousKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    const previousBucket = process.env.SUPABASE_STORAGE_BUCKET;
+    process.env.SUPABASE_URL = 'https://example.supabase.co';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-service-role-key';
+    process.env.SUPABASE_STORAGE_BUCKET = 'post-covers';
 
-    expect(moduleRef.get(AuthService)).toBeInstanceOf(AuthService);
-    expect(moduleRef.get(UsersService)).toBeInstanceOf(UsersService);
-    expect(moduleRef.get(PostsService)).toBeInstanceOf(PostsService);
-    expect(moduleRef.get(PrismaService)).toBe(fake.prisma);
-    await moduleRef.close();
+    const fake = createFakePrisma();
+    try {
+      const moduleRef = await Test.createTestingModule({
+        imports: [AppModule],
+      })
+        .overrideProvider(PrismaService)
+        .useValue(fake.prisma)
+        .compile();
+
+      expect(moduleRef.get(AuthService)).toBeInstanceOf(AuthService);
+      expect(moduleRef.get(UsersService)).toBeInstanceOf(UsersService);
+      expect(moduleRef.get(PostsService)).toBeInstanceOf(PostsService);
+      expect(moduleRef.get(PrismaService)).toBe(fake.prisma);
+      await moduleRef.close();
+    } finally {
+      restoreEnv('SUPABASE_URL', previousUrl);
+      restoreEnv('SUPABASE_SERVICE_ROLE_KEY', previousKey);
+      restoreEnv('SUPABASE_STORAGE_BUCKET', previousBucket);
+    }
   });
 
   it('omits password hashes when listing users', async () => {

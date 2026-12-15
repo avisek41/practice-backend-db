@@ -4,6 +4,8 @@ import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { AuthGuard, OptionalAuthGuard } from '../auth/auth.guard.js';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { StorageService } from '../storage/storage.service.js';
+import { MAX_COVER_IMAGE_BYTES } from './cover-image.validator.js';
 import { PostsController } from './posts.controller.js';
 import { PostsService } from './posts.service.js';
 
@@ -13,9 +15,16 @@ type StoredPost = {
   subtitle: string;
   content: string;
   published: boolean;
+  coverImageUrl: string | null;
+  coverImagePath: string | null;
   createdAt: Date;
   updatedAt: Date;
   authorId: number;
+};
+
+type StorageMock = {
+  uploadPostCover: ReturnType<typeof vi.fn>;
+  deleteFile: ReturnType<typeof vi.fn>;
 };
 
 type PostWhere = {
@@ -42,6 +51,8 @@ function seedPosts(): StoredPost[] {
     subtitle: `Subtitle ${id}`,
     content: `Content for post ${id}`,
     published,
+    coverImageUrl: null,
+    coverImagePath: null,
     createdAt: new Date(createdAt),
     updatedAt: new Date(createdAt),
     authorId,
@@ -92,10 +103,22 @@ function createFakePrisma() {
         Promise.resolve(
           posts.filter((post) => matches(post, args.where)).length,
         ),
-      findUnique: (args: { where: { id: number } }) =>
-        Promise.resolve(
-          posts.find((post) => post.id === args.where.id) ?? null,
-        ),
+      findUnique: (args: { where: { id: number } }) => {
+        const post = posts.find((row) => row.id === args.where.id);
+        return Promise.resolve(post ? { ...post } : null);
+      },
+      update: (args: { where: { id: number }; data: Partial<StoredPost> }) => {
+        const post = posts.find((row) => row.id === args.where.id);
+        if (!post) return Promise.reject(new Error('Post not found'));
+        Object.assign(post, args.data, { updatedAt: new Date() });
+        return Promise.resolve({ ...post });
+      },
+      delete: (args: { where: { id: number } }) => {
+        const index = posts.findIndex((row) => row.id === args.where.id);
+        if (index < 0) return Promise.reject(new Error('Post not found'));
+        const [removed] = posts.splice(index, 1);
+        return Promise.resolve(removed);
+      },
     },
     $transaction: (input: unknown) => {
       if (Array.isArray(input)) return Promise.all(input);
@@ -104,10 +127,32 @@ function createFakePrisma() {
     },
   };
 
-  return prisma;
+  return { prisma, posts };
+}
+
+function createStorageMock(): StorageMock {
+  let sequence = 0;
+  return {
+    uploadPostCover: vi.fn(
+      async (postId: number, file: { mimetype: string }) => {
+        sequence += 1;
+        const extension =
+          file.mimetype === 'image/png'
+            ? 'png'
+            : file.mimetype === 'image/webp'
+              ? 'webp'
+              : 'jpg';
+        const path = `posts/${postId}/file-${sequence}.${extension}`;
+        return { url: `https://cdn.example/${path}`, path };
+      },
+    ),
+    deleteFile: vi.fn(async () => undefined),
+  };
 }
 
 async function createApp() {
+  const fake = createFakePrisma();
+  const storage = createStorageMock();
   const moduleRef = await Test.createTestingModule({
     imports: [JwtModule.register({})],
     controllers: [PostsController],
@@ -115,7 +160,8 @@ async function createApp() {
       PostsService,
       AuthGuard,
       OptionalAuthGuard,
-      { provide: PrismaService, useValue: createFakePrisma() },
+      { provide: PrismaService, useValue: fake.prisma },
+      { provide: StorageService, useValue: storage },
     ],
   }).compile();
 
@@ -127,11 +173,21 @@ async function createApp() {
     }),
   );
   await app.init();
-  return { app, jwt: moduleRef.get(JwtService) };
+  return {
+    app,
+    jwt: moduleRef.get(JwtService),
+    posts: fake.posts,
+    storage,
+  };
 }
 
 async function withApp(
-  run: (harness: { app: INestApplication; jwt: JwtService }) => Promise<void>,
+  run: (harness: {
+    app: INestApplication;
+    jwt: JwtService;
+    posts: StoredPost[];
+    storage: StorageMock;
+  }) => Promise<void>,
 ) {
   const harness = await createApp();
   try {
@@ -139,6 +195,37 @@ async function withApp(
   } finally {
     await harness.app.close();
   }
+}
+
+function imageBuffer(kind: 'jpeg' | 'png' | 'webp', size = 64): Buffer {
+  const buffer = Buffer.alloc(size);
+  if (kind === 'jpeg') {
+    buffer[0] = 0xff;
+    buffer[1] = 0xd8;
+    buffer[2] = 0xff;
+    return buffer;
+  }
+  if (kind === 'png') {
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buffer);
+    return buffer;
+  }
+  buffer.write('RIFF', 0);
+  buffer.write('WEBP', 8);
+  return buffer;
+}
+
+function uploadCover(
+  app: INestApplication,
+  id: number,
+  token: string,
+  file: Buffer,
+  contentType: string,
+  filename = 'cover.bin',
+) {
+  return request(app.getHttpServer())
+    .post(`/posts/${id}/cover`)
+    .set('Authorization', `Bearer ${token}`)
+    .attach('file', file, { filename, contentType });
 }
 
 function accessToken(jwt: JwtService, sub: number, email: string) {
@@ -336,6 +423,185 @@ describe('post visibility and pagination', () => {
       await request(app.getHttpServer())
         .get('/posts?published=maybe')
         .expect(400);
+    });
+  });
+
+  it('uploads a cover and deletes the previous object when replacing it', async () => {
+    await withApp(async ({ app, jwt, posts, storage }) => {
+      const ada = await accessToken(jwt, 1, 'ada@example.com');
+      const fresh = await uploadCover(
+        app,
+        2,
+        ada,
+        imageBuffer('jpeg'),
+        'image/jpeg',
+        'ignored.jpg',
+      ).expect(201);
+
+      expect(fresh.body).toMatchObject({
+        id: 2,
+        coverImageUrl: 'https://cdn.example/posts/2/file-1.jpg',
+        coverImagePath: 'posts/2/file-1.jpg',
+      });
+      expect(storage.deleteFile).not.toHaveBeenCalled();
+      expect(storage.uploadPostCover).toHaveBeenCalledWith(
+        2,
+        expect.objectContaining({
+          mimetype: 'image/jpeg',
+          originalname: 'ignored.jpg',
+        }),
+      );
+
+      const existing = posts.find((post) => post.id === 1);
+      if (!existing) throw new Error('missing seed post');
+      existing.coverImagePath = 'posts/1/original.png';
+      existing.coverImageUrl = 'https://cdn.example/posts/1/original.png';
+
+      const replaced = await uploadCover(
+        app,
+        1,
+        ada,
+        imageBuffer('png'),
+        'image/png',
+        'not-the-object-key.jpg',
+      ).expect(201);
+
+      expect(replaced.body).toMatchObject({
+        id: 1,
+        coverImageUrl: 'https://cdn.example/posts/1/file-2.png',
+        coverImagePath: 'posts/1/file-2.png',
+      });
+      expect(storage.deleteFile).toHaveBeenCalledTimes(1);
+      expect(storage.deleteFile).toHaveBeenCalledWith('posts/1/original.png');
+      expect(storage.uploadPostCover.mock.invocationCallOrder[1]).toBeLessThan(
+        storage.deleteFile.mock.invocationCallOrder[0],
+      );
+    });
+  });
+
+  it('rejects cover changes for a missing post or a different author', async () => {
+    await withApp(async ({ app, jwt, posts, storage }) => {
+      const ada = await accessToken(jwt, 1, 'ada@example.com');
+      const grace = await accessToken(jwt, 2, 'grace@example.com');
+      const file = imageBuffer('jpeg');
+      const post = posts.find((item) => item.id === 1);
+      if (!post) throw new Error('missing seed post');
+      post.coverImagePath = 'posts/1/original.png';
+      post.coverImageUrl = 'https://cdn.example/posts/1/original.png';
+
+      await request(app.getHttpServer())
+        .post('/posts/1/cover')
+        .attach('file', file, {
+          filename: 'cover.jpg',
+          contentType: 'image/jpeg',
+        })
+        .expect(401);
+
+      await uploadCover(app, 99, ada, file, 'image/jpeg', 'cover.jpg').expect(
+        404,
+      );
+      await uploadCover(app, 1, grace, file, 'image/jpeg', 'cover.jpg').expect(
+        403,
+      );
+      await request(app.getHttpServer())
+        .delete('/posts/99/cover')
+        .set('Authorization', `Bearer ${ada}`)
+        .expect(404);
+      await request(app.getHttpServer())
+        .delete('/posts/1/cover')
+        .set('Authorization', `Bearer ${grace}`)
+        .expect(403);
+      await request(app.getHttpServer())
+        .delete('/posts/1')
+        .set('Authorization', `Bearer ${grace}`)
+        .expect(403);
+
+      expect(storage.uploadPostCover).not.toHaveBeenCalled();
+      expect(storage.deleteFile).not.toHaveBeenCalled();
+      expect(post.coverImagePath).toBe('posts/1/original.png');
+    });
+  });
+
+  it('rejects a missing, mistyped, or oversized cover file', async () => {
+    await withApp(async ({ app, jwt, storage }) => {
+      const ada = await accessToken(jwt, 1, 'ada@example.com');
+
+      await request(app.getHttpServer())
+        .post('/posts/1/cover')
+        .set('Authorization', `Bearer ${ada}`)
+        .expect(400);
+
+      await uploadCover(
+        app,
+        1,
+        ada,
+        Buffer.from('not-an-image'),
+        'image/jpeg',
+        'cover.jpg',
+      ).expect(400);
+
+      await uploadCover(
+        app,
+        1,
+        ada,
+        imageBuffer('png'),
+        'image/jpeg',
+        'cover.jpg',
+      ).expect(400);
+
+      await uploadCover(
+        app,
+        1,
+        ada,
+        imageBuffer('jpeg', MAX_COVER_IMAGE_BYTES + 1),
+        'image/jpeg',
+        'huge.jpg',
+      ).expect(400);
+
+      expect(storage.uploadPostCover).not.toHaveBeenCalled();
+    });
+  });
+
+  it('clears cover storage when the cover or the post is deleted', async () => {
+    await withApp(async ({ app, jwt, posts, storage }) => {
+      const ada = await accessToken(jwt, 1, 'ada@example.com');
+      const post = posts.find((item) => item.id === 1);
+      const other = posts.find((item) => item.id === 3);
+      if (!post || !other) throw new Error('missing seed post');
+      post.coverImagePath = 'posts/1/original.png';
+      post.coverImageUrl = 'https://cdn.example/posts/1/original.png';
+
+      const cleared = await request(app.getHttpServer())
+        .delete('/posts/1/cover')
+        .set('Authorization', `Bearer ${ada}`)
+        .expect(200);
+
+      expect(cleared.body.coverImageUrl).toBeNull();
+      expect(cleared.body.coverImagePath).toBeNull();
+      expect(storage.deleteFile).toHaveBeenCalledWith('posts/1/original.png');
+
+      storage.deleteFile.mockClear();
+      await request(app.getHttpServer())
+        .delete('/posts/1/cover')
+        .set('Authorization', `Bearer ${ada}`)
+        .expect(200);
+      expect(storage.deleteFile).not.toHaveBeenCalled();
+
+      other.coverImagePath = 'posts/3/keep.webp';
+      other.coverImageUrl = 'https://cdn.example/posts/3/keep.webp';
+      await request(app.getHttpServer())
+        .delete('/posts/3')
+        .set('Authorization', `Bearer ${ada}`)
+        .expect(200);
+      expect(storage.deleteFile).toHaveBeenCalledWith('posts/3/keep.webp');
+      await request(app.getHttpServer()).get('/posts/3').expect(404);
+
+      storage.deleteFile.mockClear();
+      await request(app.getHttpServer())
+        .delete('/posts/2')
+        .set('Authorization', `Bearer ${ada}`)
+        .expect(200);
+      expect(storage.deleteFile).not.toHaveBeenCalled();
     });
   });
 });

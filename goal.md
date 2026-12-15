@@ -39,13 +39,12 @@ Here is the grand vision of exactly what we are building for this Blog API, from
 
 ---
 
-### 🟡 Phase 7: Image Upload (Post Cover Images) (UP NEXT!)
+### ✅ Phase 7: Image Upload (Post Cover Images) (COMPLETED!)
 
 - **The Problem:** Real blogs have cover images, but so far our API only accepts text JSON (`application/json`). Databases should not store heavy image files directly (it degrades database performance), and we must prevent users from uploading oversized or malicious files (like `.exe` or `.sh`).
-- **What we will build:**
-  1. Add a `coverImage` string column to our `Post` model in Prisma.
-  2. Handle binary `multipart/form-data` uploads in NestJS using Multer and `FileInterceptor`.
-  3. Validate uploaded files with `ParseFilePipe` (enforce max size e.g. 3MB, and allow only image types: JPG, PNG, WEBP).
-  4. Save files with collision-proof unique filenames and serve them as public static assets.
-  5. Connect uploads to Swagger UI so you can test uploading directly with a file picker button!
-
+- **What we built:**
+  1. Added nullable `coverImageUrl` and `coverImagePath` columns on `Post`. The database stores the public URL and the Supabase object key, not the image bytes.
+  2. `POST /posts/:id/cover` and `DELETE /posts/:id/cover` accept multipart uploads, require a Bearer token, and allow only the post's author to change the cover.
+  3. `ParseFilePipe` enforces a 3MB limit and allows only JPEG, PNG, and WebP after checking magic bytes.
+  4. Object keys are `posts/{id}/{uuid}.{ext}`, derived from the validated MIME type. Replacing a cover, clearing it, or deleting the post removes the old Supabase object.
+  5. Swagger UI at `/api` includes a file picker for the cover upload.

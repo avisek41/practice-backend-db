@@ -5,6 +5,7 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { StorageService } from '../storage/storage.service.js';
 import { CreatePostDto } from './dto/create-post.dto.js';
 import { GetPostsQueryDto } from './dto/get-posts-query.dto.js';
 import { UpdatePostDto } from './dto/update-post.dto.js';
@@ -15,7 +16,10 @@ const MAX_LIMIT = 50;
 
 @Injectable()
 export class PostsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly storage: StorageService,
+  ) {}
 
   create(data: CreatePostDto, authorId: number) {
     return this.prisma.post.create({
@@ -98,8 +102,56 @@ export class PostsService {
         "You are not allowed to delete someone else's post!",
       );
     }
-    // 3. If they passed the check, delete it!
+    if (post.coverImagePath) {
+      await this.storage.deleteFile(post.coverImagePath);
+    }
     return this.prisma.post.delete({ where: { id } });
+  }
+
+  async uploadCover(
+    id: number,
+    authorId: number,
+    file: { buffer: Buffer; mimetype: string; originalname: string },
+  ) {
+    const post = await this.findOwnedPost(id, authorId);
+    const previousPath = post.coverImagePath;
+    const uploaded = await this.storage.uploadPostCover(id, file);
+    const updated = await this.prisma.post.update({
+      where: { id },
+      data: {
+        coverImageUrl: uploaded.url,
+        coverImagePath: uploaded.path,
+      },
+    });
+    if (previousPath) {
+      await this.storage.deleteFile(previousPath);
+    }
+    return updated;
+  }
+
+  async removeCover(id: number, authorId: number) {
+    const post = await this.findOwnedPost(id, authorId);
+    if (post.coverImagePath) {
+      await this.storage.deleteFile(post.coverImagePath);
+    }
+    return this.prisma.post.update({
+      where: { id },
+      data: {
+        coverImageUrl: null,
+        coverImagePath: null,
+      },
+    });
+  }
+
+  private async findOwnedPost(id: number, authorId: number) {
+    const post = await this.prisma.post.findUnique({ where: { id } });
+    if (!post) throw new NotFoundException('Post not found');
+    if (post.authorId !== authorId) {
+      throw new ForbiddenException(
+        "You are not allowed to edit someone else's post!",
+      );
+    }
+    return post;
   }
 }
 
