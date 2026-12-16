@@ -45,7 +45,9 @@ export class UsersService {
         id: true,
         email: true,
         createdAt: true,
-        posts: true,
+        posts: {
+          where: { published: true },
+        },
       },
     });
   }

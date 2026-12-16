@@ -1,4 +1,10 @@
-import { IsString, IsNotEmpty, IsOptional, MinLength } from 'class-validator';
+import {
+  IsBoolean,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  MinLength,
+} from 'class-validator';
 
 export class CreatePostDto {
   @IsString()
@@ -9,7 +15,7 @@ export class CreatePostDto {
   title: string;
 
   @IsString()
-  @IsOptional() // optional
+  @IsNotEmpty()
   subtitle: string;
 
   @IsString()
@@ -18,4 +24,8 @@ export class CreatePostDto {
     message: 'Content is too short! Must be at least 10 characters.',
   })
   content: string;
+
+  @IsOptional()
+  @IsBoolean()
+  published?: boolean;
 }

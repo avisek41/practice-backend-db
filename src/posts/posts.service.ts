@@ -24,8 +24,11 @@ export class PostsService {
   create(data: CreatePostDto, authorId: number) {
     return this.prisma.post.create({
       data: {
-        ...data,
-        authorId: authorId,
+        title: data.title,
+        subtitle: data.subtitle,
+        content: data.content,
+        published: data.published ?? false,
+        authorId,
       },
     });
   }
