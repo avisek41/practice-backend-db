@@ -119,6 +119,31 @@ function createFakePrisma() {
         const [removed] = posts.splice(index, 1);
         return Promise.resolve(removed);
       },
+      create: (args: {
+        data: {
+          title: string;
+          subtitle: string;
+          content: string;
+          published?: boolean;
+          authorId: number;
+        };
+      }) => {
+        const now = new Date('2024-02-01T00:00:00.000Z');
+        const post: StoredPost = {
+          id: Math.max(...posts.map((row) => row.id)) + 1,
+          title: args.data.title,
+          subtitle: args.data.subtitle,
+          content: args.data.content,
+          published: args.data.published ?? false,
+          coverImageUrl: null,
+          coverImagePath: null,
+          createdAt: now,
+          updatedAt: now,
+          authorId: args.data.authorId,
+        };
+        posts.push(post);
+        return Promise.resolve({ ...post });
+      },
     },
     $transaction: (input: unknown) => {
       if (Array.isArray(input)) return Promise.all(input);
@@ -602,6 +627,114 @@ describe('post visibility and pagination', () => {
         .set('Authorization', `Bearer ${ada}`)
         .expect(200);
       expect(storage.deleteFile).not.toHaveBeenCalled();
+    });
+  });
+
+  it('creates a draft unless the author sets published, and can publish later', async () => {
+    await withApp(async ({ app, jwt }) => {
+      const ada = await accessToken(jwt, 1, 'ada@example.com');
+      const grace = await accessToken(jwt, 2, 'grace@example.com');
+      const payload = {
+        title: 'A published note',
+        subtitle: 'Short deck',
+        content: 'Long enough content',
+      };
+
+      const draft = await request(app.getHttpServer())
+        .post('/posts')
+        .set('Authorization', `Bearer ${ada}`)
+        .send(payload)
+        .expect(201);
+      expect(draft.body).toMatchObject({
+        title: payload.title,
+        subtitle: payload.subtitle,
+        published: false,
+        authorId: 1,
+      });
+      await request(app.getHttpServer())
+        .get(`/posts/${draft.body.id}`)
+        .expect(404);
+
+      const published = await request(app.getHttpServer())
+        .post('/posts')
+        .set('Authorization', `Bearer ${ada}`)
+        .send({ ...payload, title: 'Live on create', published: true })
+        .expect(201);
+      expect(published.body.published).toBe(true);
+      await request(app.getHttpServer())
+        .get(`/posts/${published.body.id}`)
+        .expect(200);
+
+      await request(app.getHttpServer())
+        .patch(`/posts/${draft.body.id}`)
+        .set('Authorization', `Bearer ${grace}`)
+        .send({ published: true })
+        .expect(403);
+      await request(app.getHttpServer())
+        .get(`/posts/${draft.body.id}`)
+        .expect(404);
+
+      const updated = await request(app.getHttpServer())
+        .patch(`/posts/${draft.body.id}`)
+        .set('Authorization', `Bearer ${ada}`)
+        .send({ published: true })
+        .expect(200);
+      expect(updated.body.published).toBe(true);
+      await request(app.getHttpServer())
+        .get(`/posts/${draft.body.id}`)
+        .expect(200);
+    });
+  });
+
+  it('rejects a missing subtitle and a non-boolean published flag', async () => {
+    await withApp(async ({ app, jwt }) => {
+      const ada = await accessToken(jwt, 1, 'ada@example.com');
+      const payload = {
+        title: 'A published note',
+        content: 'Long enough content',
+      };
+
+      await request(app.getHttpServer())
+        .post('/posts')
+        .set('Authorization', `Bearer ${ada}`)
+        .send(payload)
+        .expect(400);
+      await request(app.getHttpServer())
+        .post('/posts')
+        .set('Authorization', `Bearer ${ada}`)
+        .send({ ...payload, subtitle: 'Short deck', published: 'yes' })
+        .expect(400);
+      await request(app.getHttpServer())
+        .patch('/posts/1')
+        .set('Authorization', `Bearer ${ada}`)
+        .send({ published: 'yes' })
+        .expect(400);
+    });
+  });
+
+  it('rejects non-integer post ids with 400', async () => {
+    await withApp(async ({ app, jwt }) => {
+      const ada = await accessToken(jwt, 1, 'ada@example.com');
+
+      await request(app.getHttpServer()).get('/posts/abc').expect(400);
+      await request(app.getHttpServer()).get('/posts/1.5').expect(400);
+      await request(app.getHttpServer())
+        .patch('/posts/abc')
+        .set('Authorization', `Bearer ${ada}`)
+        .send({ title: 'Still long enough' })
+        .expect(400);
+      await request(app.getHttpServer())
+        .delete('/posts/abc')
+        .set('Authorization', `Bearer ${ada}`)
+        .expect(400);
+      await request(app.getHttpServer())
+        .post('/posts/abc/cover')
+        .set('Authorization', `Bearer ${ada}`)
+        .expect(400);
+      await request(app.getHttpServer())
+        .delete('/posts/abc/cover')
+        .set('Authorization', `Bearer ${ada}`)
+        .expect(400);
     });
   });
 });

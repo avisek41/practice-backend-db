@@ -21,12 +21,26 @@ const SEEDED_AT = new Date('2024-01-02T00:00:00.000Z');
 
 type UserSelect = Partial<Record<keyof StoredUser, boolean>>;
 
+type ListedPost = {
+  id: number;
+  title: string;
+  published: boolean;
+};
+
 type StoredUser = {
   id: number;
   email: string;
   password: string;
   createdAt: Date;
-  posts: unknown[];
+  posts: ListedPost[];
+};
+
+type UserListSelect = {
+  id?: boolean;
+  email?: boolean;
+  createdAt?: boolean;
+  password?: boolean;
+  posts?: boolean | { where?: { published?: boolean } };
 };
 
 function projectUser(user: StoredUser, select?: UserSelect) {
@@ -151,9 +165,28 @@ function createFakePrisma() {
         users.push(user);
         return user;
       },
-      findMany: async (args?: { select?: UserSelect }) => {
+      findMany: async (args?: { select?: UserListSelect }) => {
         userQueries.push(args ?? {});
-        return users.map((user) => projectUser(user, args?.select));
+        return users.map((user) => {
+          const select = args?.select;
+          if (!select) return user;
+          const projected: Partial<StoredUser> = {};
+          if (select.id) projected.id = user.id;
+          if (select.email) projected.email = user.email;
+          if (select.createdAt) projected.createdAt = user.createdAt;
+          if (select.password) projected.password = user.password;
+          if (select.posts) {
+            const where =
+              typeof select.posts === 'object' ? select.posts.where : undefined;
+            projected.posts =
+              where?.published === undefined
+                ? user.posts
+                : user.posts.filter(
+                    (post) => post.published === where.published,
+                  );
+          }
+          return projected;
+        });
       },
     },
     refreshToken: {
@@ -246,6 +279,7 @@ async function createHarness(emails: string[]) {
     jwt: moduleRef.get(JwtService),
     refreshTokens: fake.refreshTokens,
     userQueries: fake.userQueries,
+    users: fake.users,
   };
 }
 
@@ -600,9 +634,27 @@ describe('refresh token lifecycle', () => {
           id: true,
           email: true,
           createdAt: true,
-          posts: true,
+          posts: { where: { published: true } },
         },
       });
+    });
+  });
+
+  it('omits unpublished posts when listing users', async () => {
+    await withApp(['ada@example.com'], async ({ app, users }) => {
+      users[0]?.posts.push(
+        { id: 10, title: 'Published note', published: true },
+        { id: 11, title: 'Secret draft', published: false },
+      );
+
+      const response = await request(app.getHttpServer())
+        .get('/users')
+        .expect(200);
+
+      expect(response.body[0].posts).toEqual([
+        { id: 10, title: 'Published note', published: true },
+      ]);
+      expect(JSON.stringify(response.body)).not.toContain('Secret draft');
     });
   });
 

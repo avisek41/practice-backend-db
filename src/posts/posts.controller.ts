@@ -73,8 +73,11 @@ export class PostsController {
   })
   @UseGuards(OptionalAuthGuard)
   @Get(':id')
-  findOne(@Request() req: RequestWithUser, @Param('id') id: string) {
-    return this.postsService.findOne(Number(id), req.user?.sub);
+  findOne(
+    @Request() req: RequestWithUser,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.postsService.findOne(id, req.user?.sub);
   }
 
   @ApiBearerAuth()
@@ -82,11 +85,11 @@ export class PostsController {
   @Patch(':id')
   update(
     @Request() req: { user: AccessTokenPayload },
-    @Param('id') id: string,
+    @Param('id', ParseIntPipe) id: number,
     @Body() body: UpdatePostDto,
   ) {
     const authorId = req.user.sub; // Grab their ID from the token
-    return this.postsService.update(Number(id), body, authorId);
+    return this.postsService.update(id, body, authorId);
   }
 
   @ApiBearerAuth()
@@ -94,10 +97,10 @@ export class PostsController {
   @Delete(':id')
   remove(
     @Request() req: { user: AccessTokenPayload },
-    @Param('id') id: string,
+    @Param('id', ParseIntPipe) id: number,
   ) {
     const authorId = req.user.sub; // Grab their ID from the token
-    return this.postsService.remove(Number(id), authorId);
+    return this.postsService.remove(id, authorId);
   }
 
   @ApiBearerAuth()

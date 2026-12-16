@@ -26,6 +26,9 @@ export class UsersController {
     return this.userService.findMe(req.user.sub);
   }
 
+  @ApiOperation({
+    summary: 'List users and their published posts. Drafts are omitted.',
+  })
   @Get()
   findAll() {
     return this.userService.findAll();
