@@ -80,3 +80,27 @@ This document outlines the step-by-step roadmap for building a Markdown Blog & P
   - Use Vitest/Jest to test the `PostsService`.
   - Mock the `PrismaService` to ensure tests run without hitting the real database.
   - Write tests for successful creation, validation errors, and unauthorized access.
+
+## 🔴 Phase 7: Image Upload (Post Cover Images)
+*Goal: Let authors attach a cover image without storing file bytes in Postgres.*
+
+- **Concept:** Multipart uploads, object storage, and file validation.
+- **Implementation:**
+  - Add nullable `coverImageUrl` and `coverImagePath` columns on `Post`.
+  - Store the public URL and Supabase object key, not the image itself.
+  - Add `POST /posts/:id/cover` and `DELETE /posts/:id/cover` for the post author.
+  - Enforce a 3MB limit and allow only JPEG, PNG, and WebP after checking magic bytes.
+  - Delete the old Supabase object when a cover is replaced, cleared, or the post is deleted.
+
+## 🔴 Phase 8: Core Blog Features
+*Goal: Make the API feel like a real publishing product: stable URLs, tags, search, comments, likes, and bookmarks.*
+
+- **Concept:** Slugs, many-to-many tags, nested comments, and toggleable join tables.
+- **Implementation:**
+  - Add a unique `slug` on `Post`, generate it from the title, and keep it stable unless a new slug is sent.
+  - Add `GET /posts/slug/:slug` with the same draft-privacy rule as `GET /posts/:id`.
+  - Add `Tag` + `PostTag`, accept up to 10 tags on create/update, and expose `GET /tags` with published post counts.
+  - Extend `GET /posts` with `search`, `tag`, `sortBy`, and `order` without leaking drafts.
+  - Add comments (`GET/POST /posts/:postId/comments`, `PATCH/DELETE /comments/:id`) with author-only edits.
+  - Add toggle endpoints `POST /posts/:id/like` and `POST /posts/:id/bookmark`, plus `GET /posts/bookmarks`.
+  - Keep unpublished posts hidden from non-authors across lookup, search, comments, likes, and bookmarks.

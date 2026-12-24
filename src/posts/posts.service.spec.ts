@@ -12,6 +12,7 @@ import { PostsService } from './posts.service.js';
 type StoredPost = {
   id: number;
   title: string;
+  slug: string;
   subtitle: string;
   content: string;
   published: boolean;
@@ -20,6 +21,8 @@ type StoredPost = {
   createdAt: Date;
   updatedAt: Date;
   authorId: number;
+  tags: Array<{ tag: { id: number; name: string; slug: string } }>;
+  _count: { comments: number; likes: number };
 };
 
 type StorageMock = {
@@ -30,8 +33,13 @@ type StorageMock = {
 type PostWhere = {
   published?: boolean;
   authorId?: number;
+  slug?: string;
   OR?: PostWhere[];
   AND?: PostWhere[];
+  tags?: unknown;
+  title?: unknown;
+  subtitle?: unknown;
+  content?: unknown;
 };
 
 function seedPosts(): StoredPost[] {
@@ -48,6 +56,7 @@ function seedPosts(): StoredPost[] {
   return rows.map(([id, published, authorId, createdAt]) => ({
     id,
     title: `Post ${id}`,
+    slug: `post-${id}`,
     subtitle: `Subtitle ${id}`,
     content: `Content for post ${id}`,
     published,
@@ -56,6 +65,8 @@ function seedPosts(): StoredPost[] {
     createdAt: new Date(createdAt),
     updatedAt: new Date(createdAt),
     authorId,
+    tags: [],
+    _count: { comments: 0, likes: 0 },
   }));
 }
 
@@ -68,6 +79,14 @@ function matches(post: StoredPost, where?: PostWhere): boolean {
     if (key === 'AND' && Array.isArray(value)) {
       return value.every((clause) => matches(post, clause));
     }
+    if (
+      key === 'tags' ||
+      key === 'title' ||
+      key === 'subtitle' ||
+      key === 'content'
+    ) {
+      return true;
+    }
     return post[key as keyof StoredPost] === value;
   });
 }
@@ -79,14 +98,16 @@ function createFakePrisma() {
     where?: PostWhere;
     skip?: number;
     take?: number;
-    orderBy?: { createdAt?: 'asc' | 'desc' };
+    orderBy?: { createdAt?: 'asc' | 'desc'; updatedAt?: 'asc' | 'desc' };
   }) => {
-    const direction = args.orderBy?.createdAt === 'asc' ? 1 : -1;
+    const field = args.orderBy?.updatedAt ? 'updatedAt' : 'createdAt';
+    const direction =
+      (args.orderBy?.updatedAt ?? args.orderBy?.createdAt) === 'asc' ? 1 : -1;
     return posts
       .filter((post) => matches(post, args.where))
       .sort(
         (left, right) =>
-          (left.createdAt.getTime() - right.createdAt.getTime()) * direction,
+          (left[field].getTime() - right[field].getTime()) * direction,
       )
       .slice(args.skip ?? 0, (args.skip ?? 0) + (args.take ?? posts.length));
   };
@@ -94,18 +115,52 @@ function createFakePrisma() {
   const prisma = {
     post: {
       findMany: (args: {
-        where?: PostWhere;
+        where?: PostWhere & {
+          OR?: Array<{ slug?: string | { startsWith: string } }>;
+        };
         skip?: number;
         take?: number;
-        orderBy?: { createdAt?: 'asc' | 'desc' };
-      }) => Promise.resolve(list(args)),
+        orderBy?: { createdAt?: 'asc' | 'desc'; updatedAt?: 'asc' | 'desc' };
+      }) => {
+        if (args.where?.OR) {
+          return Promise.resolve(
+            posts
+              .filter((post) =>
+                args.where?.OR?.some((clause) => {
+                  if (typeof clause.slug === 'string') {
+                    return post.slug === clause.slug;
+                  }
+                  if (
+                    clause.slug &&
+                    typeof clause.slug === 'object' &&
+                    'startsWith' in clause.slug
+                  ) {
+                    return post.slug.startsWith(clause.slug.startsWith);
+                  }
+                  return false;
+                }),
+              )
+              .map((post) => ({ slug: post.slug })),
+          );
+        }
+        return Promise.resolve(list(args));
+      },
       count: (args: { where?: PostWhere }) =>
         Promise.resolve(
           posts.filter((post) => matches(post, args.where)).length,
         ),
-      findUnique: (args: { where: { id: number } }) => {
-        const post = posts.find((row) => row.id === args.where.id);
-        return Promise.resolve(post ? { ...post } : null);
+      findUnique: (args: {
+        where: { id?: number; slug?: string };
+        select?: { id?: boolean };
+      }) => {
+        const post = posts.find((row) => {
+          if (args.where.id !== undefined) return row.id === args.where.id;
+          if (args.where.slug !== undefined) return row.slug === args.where.slug;
+          return false;
+        });
+        if (!post) return Promise.resolve(null);
+        if (args.select?.id) return Promise.resolve({ id: post.id });
+        return Promise.resolve({ ...post });
       },
       update: (args: { where: { id: number }; data: Partial<StoredPost> }) => {
         const post = posts.find((row) => row.id === args.where.id);
@@ -122,6 +177,7 @@ function createFakePrisma() {
       create: (args: {
         data: {
           title: string;
+          slug: string;
           subtitle: string;
           content: string;
           published?: boolean;
@@ -132,6 +188,7 @@ function createFakePrisma() {
         const post: StoredPost = {
           id: Math.max(...posts.map((row) => row.id)) + 1,
           title: args.data.title,
+          slug: args.data.slug,
           subtitle: args.data.subtitle,
           content: args.data.content,
           published: args.data.published ?? false,
@@ -140,10 +197,32 @@ function createFakePrisma() {
           createdAt: now,
           updatedAt: now,
           authorId: args.data.authorId,
+          tags: [],
+          _count: { comments: 0, likes: 0 },
         };
         posts.push(post);
         return Promise.resolve({ ...post });
       },
+    },
+    tag: {
+      upsert: () => Promise.resolve({ id: 1, name: 'tag', slug: 'tag' }),
+    },
+    postTag: {
+      create: () => Promise.resolve({}),
+      deleteMany: () => Promise.resolve({ count: 0 }),
+    },
+    postLike: {
+      findUnique: () => Promise.resolve(null),
+      create: () => Promise.resolve({}),
+      delete: () => Promise.resolve({}),
+      count: () => Promise.resolve(0),
+    },
+    bookmark: {
+      findUnique: () => Promise.resolve(null),
+      create: () => Promise.resolve({}),
+      delete: () => Promise.resolve({}),
+      findMany: () => Promise.resolve([]),
+      count: () => Promise.resolve(0),
     },
     $transaction: (input: unknown) => {
       if (Array.isArray(input)) return Promise.all(input);

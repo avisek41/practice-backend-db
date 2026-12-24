@@ -15,6 +15,8 @@ import {
   UploadedFile,
   ParseFilePipe,
   MaxFileSizeValidator,
+  HttpCode,
+  HttpStatus,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import {
@@ -22,10 +24,12 @@ import {
   ApiBody,
   ApiConsumes,
   ApiOperation,
+  ApiTags,
 } from '@nestjs/swagger';
 import multer from 'multer';
 import { AuthGuard, OptionalAuthGuard } from '../auth/auth.guard.js';
 import { AccessTokenPayload } from '../auth/auth.types.js';
+import { PaginationQueryDto } from '../common/dto/pagination-query.dto.js';
 import { CoverUploadExceptionFilter } from './cover-upload.exception-filter.js';
 import {
   CoverImageValidator,
@@ -40,12 +44,13 @@ type RequestWithUser = {
   user?: AccessTokenPayload;
 };
 
+@ApiTags('posts')
 @Controller('posts')
 export class PostsController {
-  // We inject the service here!
   constructor(private readonly postsService: PostsService) {}
-  // 👇 The Bouncer stands right here!
+
   @ApiBearerAuth()
+  @ApiOperation({ summary: 'Create a post with an optional slug and tags' })
   @UseGuards(AuthGuard)
   @Post()
   create(
@@ -67,6 +72,30 @@ export class PostsController {
     return this.postsService.findAll(query, req.user?.sub);
   }
 
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'List the authenticated user\'s bookmarked posts. Other authors\' drafts are omitted.',
+  })
+  @UseGuards(AuthGuard)
+  @Get('bookmarks')
+  getBookmarks(
+    @Request() req: { user: AccessTokenPayload },
+    @Query() query: PaginationQueryDto,
+  ) {
+    return this.postsService.getBookmarks(req.user.sub, query);
+  }
+
+  @ApiOperation({
+    summary:
+      'Get one post by slug. Unpublished posts are visible only to their author.',
+  })
+  @UseGuards(OptionalAuthGuard)
+  @Get('slug/:slug')
+  findBySlug(@Request() req: RequestWithUser, @Param('slug') slug: string) {
+    return this.postsService.findBySlug(slug, req.user?.sub);
+  }
+
   @ApiOperation({
     summary:
       'Get one post. Unpublished posts are visible only to their author.',
@@ -81,6 +110,7 @@ export class PostsController {
   }
 
   @ApiBearerAuth()
+  @ApiOperation({ summary: 'Update a post you authored' })
   @UseGuards(AuthGuard)
   @Patch(':id')
   update(
@@ -88,18 +118,19 @@ export class PostsController {
     @Param('id', ParseIntPipe) id: number,
     @Body() body: UpdatePostDto,
   ) {
-    const authorId = req.user.sub; // Grab their ID from the token
+    const authorId = req.user.sub;
     return this.postsService.update(id, body, authorId);
   }
 
   @ApiBearerAuth()
+  @ApiOperation({ summary: 'Delete a post you authored' })
   @UseGuards(AuthGuard)
   @Delete(':id')
   remove(
     @Request() req: { user: AccessTokenPayload },
     @Param('id', ParseIntPipe) id: number,
   ) {
-    const authorId = req.user.sub; // Grab their ID from the token
+    const authorId = req.user.sub;
     return this.postsService.remove(id, authorId);
   }
 
@@ -156,5 +187,33 @@ export class PostsController {
     @Param('id', ParseIntPipe) id: number,
   ) {
     return this.postsService.removeCover(id, req.user.sub);
+  }
+
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Toggle a like on a visible post for the authenticated user',
+  })
+  @UseGuards(AuthGuard)
+  @HttpCode(HttpStatus.OK)
+  @Post(':id/like')
+  toggleLike(
+    @Request() req: { user: AccessTokenPayload },
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.postsService.toggleLike(id, req.user.sub);
+  }
+
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Toggle a bookmark on a visible post for the authenticated user',
+  })
+  @UseGuards(AuthGuard)
+  @HttpCode(HttpStatus.OK)
+  @Post(':id/bookmark')
+  toggleBookmark(
+    @Request() req: { user: AccessTokenPayload },
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.postsService.toggleBookmark(id, req.user.sub);
   }
 }

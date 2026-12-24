@@ -1,6 +1,6 @@
 # Blog API Project Goals
 
-Here is the grand vision of exactly what we are building for this Blog API, from Phase 0 all the way to Phase 7!
+Here is the grand vision of exactly what we are building for this Blog API, from Phase 0 all the way to Phase 8!
 
 ### ✅ Phase 0: The Basics (COMPLETED!)
 
@@ -48,3 +48,15 @@ Here is the grand vision of exactly what we are building for this Blog API, from
   3. `ParseFilePipe` enforces a 3MB limit and allows only JPEG, PNG, and WebP after checking magic bytes.
   4. Object keys are `posts/{id}/{uuid}.{ext}`, derived from the validated MIME type. Replacing a cover, clearing it, or deleting the post removes the old Supabase object.
   5. Swagger UI at `/api` includes a file picker for the cover upload.
+
+---
+
+### ✅ Phase 8: Core Blog Features (COMPLETED!)
+
+- **The Problem:** A publishing API needs stable URLs, taxonomy, discussion, and reader actions. Drafts must stay private while those features are added.
+- **What we built:**
+  1. Unique post slugs, generated from the title (or an explicit slug) and kept stable unless the author sends a new slug. `GET /posts/slug/:slug` uses the same draft-privacy rule as `GET /posts/:id`.
+  2. Tags with an explicit `PostTag` join table. Create/update accept up to 10 tags, and `GET /tags` returns published post counts only.
+  3. `GET /posts` supports `search`, `tag`, `sortBy`, and `order`, always combined with the existing visibility filter so drafts never leak through search.
+  4. Comments on visible posts, with author-only edit/delete and safe author fields (`id`, `email`).
+  5. Toggleable likes and bookmarks. `GET /posts/bookmarks` omits posts that were later unpublished by another author.
