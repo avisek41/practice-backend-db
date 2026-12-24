@@ -1,10 +1,34 @@
+import { Transform } from 'class-transformer';
 import {
+  ArrayMaxSize,
+  IsArray,
   IsBoolean,
   IsNotEmpty,
   IsOptional,
   IsString,
   MinLength,
 } from 'class-validator';
+import { slugify } from '../../common/utils/slug.util.js';
+
+function normalizeTagList(value: unknown): unknown {
+  if (!Array.isArray(value)) return value;
+
+  const seen = new Set<string>();
+  const tags: unknown[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') {
+      tags.push(item);
+      continue;
+    }
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const key = slugify(trimmed, trimmed.toLowerCase());
+    if (seen.has(key)) continue;
+    seen.add(key);
+    tags.push(trimmed);
+  }
+  return tags;
+}
 
 export class CreatePostDto {
   @IsString()
@@ -28,4 +52,17 @@ export class CreatePostDto {
   @IsOptional()
   @IsBoolean()
   published?: boolean;
+
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  slug?: string;
+
+  @IsOptional()
+  @Transform(({ value }) => normalizeTagList(value))
+  @IsArray()
+  @ArrayMaxSize(10)
+  @IsString({ each: true })
+  @IsNotEmpty({ each: true })
+  tags?: string[];
 }
