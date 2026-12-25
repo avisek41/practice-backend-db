@@ -746,3 +746,235 @@ describe('refresh token lifecycle', () => {
     });
   });
 });
+
+describe('AuthService session polish', () => {
+  const currentUser = {
+    sub: 7,
+    email: 'ada@example.com',
+    sid: 'family-current',
+  };
+
+  function createPrismaMock() {
+    return {
+      user: {
+        findUnique: vi.fn(),
+        update: vi.fn(),
+      },
+      refreshToken: {
+        findMany: vi.fn(),
+        updateMany: vi.fn(),
+      },
+      $transaction: vi.fn(),
+    };
+  }
+
+  function createService() {
+    const prisma = createPrismaMock();
+    prisma.$transaction.mockImplementation(async (input: unknown) => {
+      if (typeof input === 'function') return input(prisma);
+      throw new Error('Unsupported transaction');
+    });
+    const service = new AuthService(prisma as never, {} as never);
+    return { service, prisma };
+  }
+
+  it('lists only active sessions, marks the current family, and never exposes tokenHash', async () => {
+    const { service, prisma } = createService();
+    const createdAt = new Date('2026-01-02T00:00:00.000Z');
+    const expiresAt = new Date('2026-01-09T00:00:00.000Z');
+    prisma.refreshToken.findMany.mockResolvedValue([
+      {
+        id: 'token-1',
+        familyId: 'family-current',
+        createdAt,
+        expiresAt,
+        tokenHash: 'should-not-leak',
+      },
+      {
+        id: 'token-2',
+        familyId: 'family-other',
+        createdAt,
+        expiresAt,
+        tokenHash: 'also-secret',
+      },
+    ]);
+
+    const sessions = await service.listSessions(currentUser);
+
+    expect(prisma.refreshToken.findMany).toHaveBeenCalledWith({
+      where: {
+        userId: 7,
+        revokedAt: null,
+        expiresAt: { gt: expect.any(Date) },
+      },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        familyId: true,
+        createdAt: true,
+        expiresAt: true,
+      },
+    });
+    expect(sessions).toEqual([
+      {
+        id: 'token-1',
+        familyId: 'family-current',
+        createdAt,
+        expiresAt,
+        isCurrent: true,
+      },
+      {
+        id: 'token-2',
+        familyId: 'family-other',
+        createdAt,
+        expiresAt,
+        isCurrent: false,
+      },
+    ]);
+    expect(JSON.stringify(sessions)).not.toContain('tokenHash');
+    expect(JSON.stringify(sessions)).not.toContain('should-not-leak');
+  });
+
+  it('revokes every active session for the authenticated user only', async () => {
+    const { service, prisma } = createService();
+    prisma.refreshToken.updateMany.mockResolvedValue({ count: 3 });
+
+    await expect(service.logoutAll(currentUser)).resolves.toEqual({
+      message: 'Logged out from all sessions',
+      revokedSessions: 3,
+    });
+    expect(prisma.refreshToken.updateMany).toHaveBeenCalledWith({
+      where: { userId: 7, revokedAt: null },
+      data: { revokedAt: expect.any(Date) },
+    });
+  });
+
+  it('updates the password hash, keeps the current family, and revokes other families', async () => {
+    const { service, prisma } = createService();
+    prisma.user.findUnique.mockResolvedValue({
+      id: 7,
+      email: 'ada@example.com',
+      password: await bcrypt.hash('password123', 4),
+    });
+    prisma.user.update.mockResolvedValue({});
+    prisma.refreshToken.updateMany.mockResolvedValue({ count: 2 });
+
+    await expect(
+      service.changePassword(currentUser, {
+        currentPassword: 'password123',
+        newPassword: 'new-password',
+        confirmNewPassword: 'new-password',
+      }),
+    ).resolves.toEqual({
+      message: 'Password updated',
+      revokedSessions: 2,
+    });
+
+    const updatedHash = prisma.user.update.mock.calls[0][0].data.password;
+    expect(updatedHash).not.toBe('new-password');
+    await expect(bcrypt.compare('new-password', updatedHash)).resolves.toBe(
+      true,
+    );
+    expect(prisma.refreshToken.updateMany).toHaveBeenCalledWith({
+      where: {
+        userId: 7,
+        revokedAt: null,
+        familyId: { not: 'family-current' },
+      },
+      data: { revokedAt: expect.any(Date) },
+    });
+  });
+
+  it('rejects a wrong current password with 401', async () => {
+    const { service, prisma } = createService();
+    prisma.user.findUnique.mockResolvedValue({
+      id: 7,
+      password: await bcrypt.hash('password123', 4),
+    });
+
+    await expect(
+      service.changePassword(currentUser, {
+        currentPassword: 'wrong-password',
+        newPassword: 'new-password',
+        confirmNewPassword: 'new-password',
+      }),
+    ).rejects.toMatchObject({
+      status: 401,
+      message: 'Current password is incorrect',
+    });
+    expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+
+  it('rejects mismatched confirmation with 400', async () => {
+    const { service, prisma } = createService();
+
+    await expect(
+      service.changePassword(currentUser, {
+        currentPassword: 'password123',
+        newPassword: 'new-password',
+        confirmNewPassword: 'different-password',
+      }),
+    ).rejects.toMatchObject({
+      status: 400,
+      message: 'Passwords do not match!',
+    });
+    expect(prisma.user.findUnique).not.toHaveBeenCalled();
+  });
+
+  it('rejects reusing the current password with 400', async () => {
+    const { service, prisma } = createService();
+
+    await expect(
+      service.changePassword(currentUser, {
+        currentPassword: 'password123',
+        newPassword: 'password123',
+        confirmNewPassword: 'password123',
+      }),
+    ).rejects.toMatchObject({
+      status: 400,
+      message: 'New password must be different from current password',
+    });
+    expect(prisma.user.findUnique).not.toHaveBeenCalled();
+  });
+
+  it('revokes every active session when the access token has no sid', async () => {
+    const { service, prisma } = createService();
+    prisma.user.findUnique.mockResolvedValue({
+      id: 7,
+      password: await bcrypt.hash('password123', 4),
+    });
+    prisma.user.update.mockResolvedValue({});
+    prisma.refreshToken.updateMany.mockResolvedValue({ count: 4 });
+
+    await expect(
+      service.changePassword(
+        { sub: 7, email: 'ada@example.com' },
+        {
+          currentPassword: 'password123',
+          newPassword: 'new-password',
+          confirmNewPassword: 'new-password',
+        },
+      ),
+    ).resolves.toEqual({
+      message: 'Password updated',
+      revokedSessions: 4,
+    });
+    expect(prisma.refreshToken.updateMany).toHaveBeenCalledWith({
+      where: { userId: 7, revokedAt: null },
+      data: { revokedAt: expect.any(Date) },
+    });
+  });
+
+  it('revokes a single session family for the caller userId only', async () => {
+    const { service, prisma } = createService();
+    prisma.refreshToken.updateMany.mockResolvedValue({ count: 1 });
+
+    await expect(
+      service.revokeSession(currentUser, 'family-other'),
+    ).resolves.toEqual({ message: 'Session revoked' });
+    expect(prisma.refreshToken.updateMany).toHaveBeenCalledWith({
+      where: { familyId: 'family-other', userId: 7, revokedAt: null },
+      data: { revokedAt: expect.any(Date) },
+    });
+  });
+});

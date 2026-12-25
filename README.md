@@ -72,6 +72,10 @@ Swagger UI: [http://localhost:3000/api](http://localhost:3000/api)
 | Auth | `POST` | `/auth/login` | Public |
 | Auth | `POST` | `/auth/refresh` | Public |
 | Auth | `POST` | `/auth/logout` | Bearer |
+| Auth | `GET` | `/auth/sessions` | Bearer |
+| Auth | `DELETE` | `/auth/sessions/:familyId` | Bearer |
+| Auth | `POST` | `/auth/logout-all` | Bearer |
+| Auth | `POST` | `/auth/change-password` | Bearer |
 | Users | `POST` | `/users` | Public |
 | Users | `GET` | `/users` | Public |
 | Users | `GET` | `/users/me` | Bearer |

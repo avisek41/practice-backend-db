@@ -1,8 +1,13 @@
-import { Injectable, UnauthorizedException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { createHash, randomUUID, timingSafeEqual } from 'crypto';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { ChangePasswordDto } from './dto/change-password.dto.js';
 import { LoginDto } from './dto/login.dto.js';
 import { AccessTokenPayload, RefreshTokenPayload } from './auth.types.js';
 
@@ -123,6 +128,100 @@ export class AuthService {
       data: { revokedAt: new Date() },
     });
     return { message: 'Logged out' };
+  }
+
+  async listSessions(user: AccessTokenPayload) {
+    const userId = this.requireUserId(user.sub);
+    const sessions = await this.prisma.refreshToken.findMany({
+      where: {
+        userId,
+        revokedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        familyId: true,
+        createdAt: true,
+        expiresAt: true,
+      },
+    });
+
+    return sessions.map((session) => ({
+      id: session.id,
+      familyId: session.familyId,
+      createdAt: session.createdAt,
+      expiresAt: session.expiresAt,
+      isCurrent: Boolean(user.sid && session.familyId === user.sid),
+    }));
+  }
+
+  async logoutAll(user: AccessTokenPayload) {
+    const userId = this.requireUserId(user.sub);
+    const result = await this.prisma.refreshToken.updateMany({
+      where: { userId, revokedAt: null },
+      data: { revokedAt: new Date() },
+    });
+
+    return {
+      message: 'Logged out from all sessions',
+      revokedSessions: result.count,
+    };
+  }
+
+  async changePassword(user: AccessTokenPayload, data: ChangePasswordDto) {
+    if (data.newPassword !== data.confirmNewPassword) {
+      throw new BadRequestException('Passwords do not match!');
+    }
+    if (data.newPassword === data.currentPassword) {
+      throw new BadRequestException(
+        'New password must be different from current password',
+      );
+    }
+
+    const userId = this.requireUserId(user.sub);
+    const record = await this.prisma.user.findUnique({
+      where: { id: userId },
+    });
+    if (!record) {
+      throw new UnauthorizedException('Invalid credentials');
+    }
+
+    const passwordMatches = await bcrypt.compare(
+      data.currentPassword,
+      record.password,
+    );
+    if (!passwordMatches) {
+      throw new UnauthorizedException('Current password is incorrect');
+    }
+
+    const password = await bcrypt.hash(data.newPassword, 10);
+    const revoked = await this.prisma.$transaction(async (tx) => {
+      await tx.user.update({
+        where: { id: userId },
+        data: { password },
+      });
+
+      return tx.refreshToken.updateMany({
+        where: {
+          userId,
+          revokedAt: null,
+          ...(user.sid ? { familyId: { not: user.sid } } : {}),
+        },
+        data: { revokedAt: new Date() },
+      });
+    });
+
+    return {
+      message: 'Password updated',
+      revokedSessions: revoked.count,
+    };
+  }
+
+  async revokeSession(user: AccessTokenPayload, familyId: string) {
+    const userId = this.requireUserId(user.sub);
+    await this.revokeFamily(familyId, userId);
+    return { message: 'Session revoked' };
   }
 
   private async rotate(

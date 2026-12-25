@@ -1,0 +1,17 @@
+import { IsNotEmpty, IsString, MinLength } from 'class-validator';
+
+export class ChangePasswordDto {
+  @IsString()
+  @IsNotEmpty()
+  currentPassword: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MinLength(6, { message: 'Password must be at least 6 characters' })
+  newPassword: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MinLength(6, { message: 'Confirm password must be at least 6 characters' })
+  confirmNewPassword: string;
+}
