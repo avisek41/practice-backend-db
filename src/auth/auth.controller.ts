@@ -9,6 +9,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import { AuthGuard, extractBearerToken } from './auth.guard.js';
 import { AuthService } from './auth.service.js';
 import { AccessTokenPayload } from './auth.types.js';
@@ -22,6 +23,7 @@ export class AuthController {
   constructor(private readonly authService: AuthService) {}
 
   @ApiOperation({ summary: 'Log in and start a refresh session' })
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
   @HttpCode(HttpStatus.OK)
   @Post('login')
   login(@Body() body: LoginDto) {
@@ -31,6 +33,7 @@ export class AuthController {
   @ApiOperation({
     summary: 'Rotate a refresh token and issue a new access token',
   })
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @HttpCode(HttpStatus.OK)
   @Post('refresh')
   refresh(

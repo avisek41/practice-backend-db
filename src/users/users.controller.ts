@@ -3,12 +3,15 @@ import {
   Controller,
   Get,
   Post,
+  Query,
   Request,
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import { AuthGuard } from '../auth/auth.guard.js';
 import { AccessTokenPayload } from '../auth/auth.types.js';
+import { PaginationQueryDto } from '../common/dto/pagination-query.dto.js';
 import { CreateUserDto } from './dto/create-user.dto.js';
 import { UsersService } from './users.service.js';
 
@@ -27,13 +30,16 @@ export class UsersController {
   }
 
   @ApiOperation({
-    summary: 'List users and their published posts. Drafts are omitted.',
+    summary:
+      'List users and their published posts with pagination. Drafts are omitted.',
   })
   @Get()
-  findAll() {
-    return this.userService.findAll();
+  findAll(@Query() query: PaginationQueryDto) {
+    return this.userService.findAll(query);
   }
 
+  @ApiOperation({ summary: 'Create an account and start a refresh session' })
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
   @Post()
   create(@Body() body: CreateUserDto) {
     return this.userService.create(body);

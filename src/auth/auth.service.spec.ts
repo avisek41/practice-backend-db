@@ -90,8 +90,12 @@ type FakePrisma = {
       data: { email: string; password: string };
     }) => Promise<StoredUser>;
     findMany: (args?: {
+      skip?: number;
+      take?: number;
+      orderBy?: { id?: 'asc' | 'desc' };
       select?: UserSelect;
     }) => Promise<Array<StoredUser | Partial<StoredUser>>>;
+    count: () => Promise<number>;
   };
   refreshToken: {
     create: (args: {
@@ -109,7 +113,10 @@ type FakePrisma = {
       data: Partial<StoredRefreshToken>;
     }) => Promise<{ count: number }>;
   };
-  $transaction: <T>(callback: (tx: FakePrisma) => Promise<T>) => Promise<T>;
+  $transaction: {
+    <T>(callback: (tx: FakePrisma) => Promise<T>): Promise<T>;
+    <T>(operations: Promise<T>[]): Promise<T[]>;
+  };
 };
 
 function createFakePrisma() {
@@ -165,9 +172,19 @@ function createFakePrisma() {
         users.push(user);
         return user;
       },
-      findMany: async (args?: { select?: UserListSelect }) => {
+      findMany: async (args?: {
+        skip?: number;
+        take?: number;
+        orderBy?: { id?: 'asc' | 'desc' };
+        select?: UserListSelect;
+      }) => {
         userQueries.push(args ?? {});
-        return users.map((user) => {
+        const ordered = [...users].sort((left, right) =>
+          args?.orderBy?.id === 'desc' ? right.id - left.id : left.id - right.id,
+        );
+        const start = args?.skip ?? 0;
+        const end = args?.take === undefined ? undefined : start + args.take;
+        return ordered.slice(start, end).map((user) => {
           const select = args?.select;
           if (!select) return user;
           const projected: Partial<StoredUser> = {};
@@ -188,6 +205,7 @@ function createFakePrisma() {
           return projected;
         });
       },
+      count: async () => users.length,
     },
     refreshToken: {
       create: async ({
@@ -227,7 +245,13 @@ function createFakePrisma() {
         return { count };
       },
     },
-    $transaction: (callback) => callback(prisma),
+    $transaction: ((input: unknown) => {
+      if (Array.isArray(input)) return Promise.all(input);
+      if (typeof input === 'function') {
+        return (input as (tx: FakePrisma) => Promise<unknown>)(prisma);
+      }
+      throw new Error('Unsupported transaction');
+    }) as FakePrisma['$transaction'],
   };
 
   return { prisma, users, refreshTokens, userQueries };
@@ -620,16 +644,22 @@ describe('refresh token lifecycle', () => {
         .get('/users')
         .expect(200);
 
-      expect(response.body).toEqual([
-        {
-          id: 1,
-          email: 'ada@example.com',
-          createdAt: SEEDED_AT.toISOString(),
-          posts: [],
-        },
-      ]);
+      expect(response.body).toEqual({
+        data: [
+          {
+            id: 1,
+            email: 'ada@example.com',
+            createdAt: SEEDED_AT.toISOString(),
+            posts: [],
+          },
+        ],
+        meta: { total: 1, page: 1, limit: 10, totalPages: 1 },
+      });
       expect(JSON.stringify(response.body)).not.toContain('password');
       expect(userQueries).toContainEqual({
+        skip: 0,
+        take: 10,
+        orderBy: { id: 'asc' },
         select: {
           id: true,
           email: true,
@@ -651,7 +681,7 @@ describe('refresh token lifecycle', () => {
         .get('/users')
         .expect(200);
 
-      expect(response.body[0].posts).toEqual([
+      expect(response.body.data[0].posts).toEqual([
         { id: 10, title: 'Published note', published: true },
       ]);
       expect(JSON.stringify(response.body)).not.toContain('Secret draft');

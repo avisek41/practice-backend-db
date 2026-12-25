@@ -5,6 +5,12 @@ import {
 } from '@nestjs/common';
 import * as bcrypt from 'bcrypt';
 import { AuthService } from '../auth/auth.service.js';
+import { PaginationQueryDto } from '../common/dto/pagination-query.dto.js';
+import {
+  clampLimit,
+  clampPage,
+  paginationMeta,
+} from '../common/utils/pagination.util.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { CreateUserDto } from './dto/create-user.dto.js';
 
@@ -39,17 +45,31 @@ export class UsersService {
     };
   }
 
-  findAll() {
-    return this.prisma.user.findMany({
-      select: {
-        id: true,
-        email: true,
-        createdAt: true,
-        posts: {
-          where: { published: true },
+  async findAll(query: PaginationQueryDto) {
+    const page = clampPage(query.page);
+    const limit = clampLimit(query.limit);
+
+    const [data, total] = await this.prisma.$transaction([
+      this.prisma.user.findMany({
+        skip: (page - 1) * limit,
+        take: limit,
+        orderBy: { id: 'asc' },
+        select: {
+          id: true,
+          email: true,
+          createdAt: true,
+          posts: {
+            where: { published: true },
+          },
         },
-      },
-    });
+      }),
+      this.prisma.user.count(),
+    ]);
+
+    return {
+      data,
+      meta: paginationMeta(total, page, limit),
+    };
   }
 
   async findMe(userId: number) {
